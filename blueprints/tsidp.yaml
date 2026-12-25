@@ -6,6 +6,8 @@
 # - Group property mapping: plain group-per-claim, no name-linking to local groups
 # - tsidp-source-authentication flow: copy of default-source-authentication,
 #   plus User Write (+ reuse-connection policy) before User Login
+# - MFA on top of tsidp: always for a tailnet identity (`sub`) we haven't seen for
+#   this user, and again whenever this browser's last MFA is more than 7 days old
 # - Patches the existing "Sign in with Tailscale" source to use the new flow
 #   (partial update; secrets untouched)
 version: 1
@@ -73,6 +75,19 @@ entries:
         pctx = plan.context
         new = pctx.get("goauthentik.io/sources/connection")
         user = pctx.get("pending_user")
+
+        # Remember this `sub` so its next login skips the enrollment MFA stage.
+        # User Write (the stage this policy is bound to) does the actual saving.
+        # Only enroll if this flow really validated an MFA device: if the MFA stage
+        # was ever skipped by mistake, the sub stays unknown and is challenged again.
+        if new and user:
+            subs = user.attributes.get("tsidp_subs", [])
+            mfa_passed = bool(pctx.get("auth_method_args", {}).get("mfa_devices"))
+            if new.identifier not in subs and mfa_passed:
+                ak_logger.info("tsidp: enrolling sub", sub=new.identifier)
+                attrs = pctx.setdefault("prompt_data", {}).setdefault("attributes", {})
+                attrs["tsidp_subs"] = [*subs, new.identifier]
+
         if not new or new.pk or not user:
             return True  # already an existing connection, nothing to fix
 
@@ -85,6 +100,54 @@ entries:
                     setattr(existing, f, getattr(new, f))
             pctx["goauthentik.io/sources/connection"] = existing
         return True
+
+  # ── MFA policies: which of the two MFA stages applies ───────────────
+  # Known subs live in the user's attributes.tsidp_subs. Never expose that attribute
+  # in a user-editable prompt: adding a sub to it bypasses the enrollment challenge.
+  - model: authentik_policies_expression.expressionpolicy
+    id: tsidp-sub-unknown
+    identifiers:
+      name: tsidp-sub-unknown
+    attrs:
+      expression: |
+        # True = run the enrollment MFA stage
+        pctx = context["flow_plan"].context
+        sub = pctx["goauthentik.io/sources/connection"].identifier
+        return sub not in pctx["pending_user"].attributes.get("tsidp_subs", [])
+
+  - model: authentik_policies_expression.expressionpolicy
+    id: tsidp-sub-known
+    identifiers:
+      name: tsidp-sub-known
+    attrs:
+      expression: |
+        # True = run the periodic MFA stage (skipped for unknown subs, which have
+        # just passed the enrollment stage)
+        pctx = context["flow_plan"].context
+        sub = pctx["goauthentik.io/sources/connection"].identifier
+        return sub in pctx["pending_user"].attributes.get("tsidp_subs", [])
+
+  # ── MFA stages ──────────────────────────────────────────────────────
+  # `deny` matters on both: with `configure`, someone holding only a Tailscale
+  # identity could register their own MFA device and then pass the check with it.
+  # Users without MFA must sign in the normal way and set it up first.
+  - model: authentik_stages_authenticator_validate.authenticatorvalidatestage
+    id: tsidp-mfa-enroll
+    identifiers:
+      name: tsidp-mfa-enroll
+    attrs:
+      not_configured_action: deny
+      last_auth_threshold: seconds=0  # always prompt, never reuse a recent MFA
+
+  - model: authentik_stages_authenticator_validate.authenticatorvalidatestage
+    id: tsidp-mfa-periodic
+    identifiers:
+      name: tsidp-mfa-periodic
+    attrs:
+      not_configured_action: deny
+      # Remembered per browser in a signed cookie, not per account, so MFA on one
+      # device doesn't vouch for another.
+      last_auth_threshold: days=7
 
   # ── Flow: copy of default-source-authentication + tsidp bits ───────
   - model: authentik_policies_expression.expressionpolicy
@@ -108,6 +171,10 @@ entries:
     id: tsidp-user-login
     identifiers:
       name: tsidp-source-authentication-login
+    attrs:
+      # MFA age is only checked at login, so end tsidp sessions daily. Otherwise a
+      # long-lived session would never reach the 7-day check.
+      session_duration: days=1
 
   - model: authentik_flows.flow
     id: flow
@@ -127,6 +194,51 @@ entries:
     attrs:
       negate: false
       enabled: true
+      timeout: 30
+
+  # Both MFA stages must stay ahead of User Write (order 0), which saves the sub.
+  # New sub for this user: always require MFA
+  - model: authentik_flows.flowstagebinding
+    id: tsidp-mfa-enroll-binding
+    identifiers:
+      order: -10
+      stage: !KeyOf tsidp-mfa-enroll
+      target: !KeyOf flow
+    attrs:
+      # the matched user and sub only exist in the live plan
+      evaluate_on_plan: false
+      re_evaluate_policies: true
+
+  - model: authentik_policies.policybinding
+    identifiers:
+      order: 0
+      policy: !KeyOf tsidp-sub-unknown
+      target: !KeyOf tsidp-mfa-enroll-binding
+    attrs:
+      enabled: true
+      failure_result: true  # fail closed: a policy error means "ask for MFA"
+      timeout: 30
+
+  # Known sub: require MFA if this browser's last one is too old
+  - model: authentik_flows.flowstagebinding
+    id: tsidp-mfa-periodic-binding
+    identifiers:
+      order: -5
+      stage: !KeyOf tsidp-mfa-periodic
+      target: !KeyOf flow
+    attrs:
+      # the matched user and sub only exist in the live plan
+      evaluate_on_plan: false
+      re_evaluate_policies: true
+
+  - model: authentik_policies.policybinding
+    identifiers:
+      order: 0
+      policy: !KeyOf tsidp-sub-known
+      target: !KeyOf tsidp-mfa-periodic-binding
+    attrs:
+      enabled: true
+      failure_result: true  # fail closed: a policy error means "ask for MFA"
       timeout: 30
 
   - model: authentik_flows.flowstagebinding
